@@ -1,0 +1,66 @@
+# EXAMPLE ONLY. Not added to any board repo.
+# A board repo workflow that runs the published vetting image.
+#
+# The image ghcr.io/gamename/pcb-vetting is public, so any board repo can pull
+# it. The credentials below use the workflow's own token; they are harmless for
+# a public image and only matter if the package is ever made private.
+#
+# Put a pcb-vetting.yml in the board repo root (see examples/pcb-vetting.yml)
+# so the fab-gate settings match the board's own fab-gate workflow.
+name: PCB vetting
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 13 * * 1'   # weekly stock watch, Mondays 13:17 UTC
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  vet:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/gamename/pcb-vetting:main
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --network none
+      volumes:
+        - ${{ github.workspace }}/vetting-out:/out
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Run vet-pcb
+        run: vet-pcb "$GITHUB_WORKSPACE" --out /out
+      - name: Upload vetting report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vetting-report
+          path: vetting-out/
+
+  # Order-day checks: JLC can supply
+  # every line, and JLC's own footprint lands on our pads at our CPL origin.
+  # Needs easyeda.com + jlcpcb.com, so this job has NO `--network none`.
+  # Required before every JLC order; also run weekly to catch parts going dead.
+  jlc-order:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/gamename/pcb-vetting:main
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      volumes:
+        - ${{ github.workspace }}/jlc-order-out:/out
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Run vet-jlc-order
+        run: vet-jlc-order "$GITHUB_WORKSPACE" --out /out
+      - name: Upload JLC order report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jlc-order-report
+          path: jlc-order-out/

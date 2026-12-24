@@ -1,0 +1,23 @@
+# KiBot configuration used by vet-pcb.
+kibot:
+  version: 1
+preflight:
+  erc: true
+  drc:
+    schematic_parity: true
+    all_track_errors: true
+  check_zone_fills: true
+  check_fields:
+    - field: LCSC
+      regex: '^C[0-9]+$'
+      severity: warning
+outputs:
+  - name: bom_csv
+    type: bom
+    options:
+      format: CSV
+  - name: pos
+    type: position
+    options:
+      format: CSV
+      only_smd: false

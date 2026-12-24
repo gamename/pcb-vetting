@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""vet-jlc-order: order-day JLC placement and stock checks.
+
+A JLCPCB reorder showed two failures that
+vet-pcb cannot see, because vet-pcb runs with no network:
+
+1. a part on the BOM that JLC can no longer supply;
+2. a substitute whose JLC library footprint has its origin 0.8 mm away from ours,
+   so JLC placed it off its pads.
+
+This entrypoint runs `pcb-gate placement` and `pcb-gate stock` from pcb-fab-gate
+against the BOM being ordered. Both need easyeda.com and jlcpcb.com, so run this
+container WITHOUT `--network none`. It reads the board repo only (a copy) and
+sends nothing but LCSC part numbers to JLC/EasyEDA.
+
+    docker run --rm -v "$PWD:/work:ro" -v "$PWD/out:/out" \
+      --entrypoint vet-jlc-order ghcr.io/gamename/pcb-vetting:main \
+      /work --bom /work/rev1/jlcpcb/order-bom.csv --boards 10
+
+Settings come from pcb-vetting.yml like vet-pcb (project_dir, cpl_include_tht),
+plus optional `order_bom` (repo-relative) and `order_boards`.
+Exit 0 = both PASS, 1 = a check failed or could not run, 2 = usage error.
+"""
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+_l = importlib.machinery.SourceFileLoader("vetpcb", os.environ.get("VET_PCB", "/usr/local/bin/vet-pcb"))
+_s = importlib.util.spec_from_loader("vetpcb", _l)
+vp = importlib.util.module_from_spec(_s)
+_l.exec_module(vp)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="vet-jlc-order", description=__doc__.split("\n")[0])
+    ap.add_argument("board_dir", nargs="?", default="/work")
+    ap.add_argument("--out", default="/out")
+    ap.add_argument("--project-dir")
+    ap.add_argument("--bom", help="the BOM being ordered (path; repo-relative paths are taken from board_dir). "
+                                  "Default: order_bom in pcb-vetting.yml, else the board's own LCSC fields")
+    ap.add_argument("--boards", type=int, help="boards ordered (default order_boards in pcb-vetting.yml, else 10)")
+    ap.add_argument("--cpl-include-tht", action="store_true", default=None)
+    a = ap.parse_args()
+
+    src = os.path.abspath(a.board_dir)
+    out = os.path.abspath(a.out)
+    if not os.path.isdir(src):
+        print("board directory not found: %s" % src, file=sys.stderr)
+        return 2
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    cfg = vp.read_simple_yaml(os.path.join(src, "pcb-vetting.yml"))
+    project_rel = a.project_dir or cfg.get("project_dir")
+    if not project_rel:
+        hits = vp.find_projects(src)
+        if len(hits) != 1:
+            print("found %d KiCad projects; set project_dir or pass --project-dir" % len(hits), file=sys.stderr)
+            return 2
+        project_rel = hits[0]
+    if os.path.isdir(os.path.join(src, project_rel)):
+        cfg.update({k: v for k, v in vp.read_simple_yaml(os.path.join(src, project_rel, "pcb-vetting.yml")).items()
+                    if k not in cfg})
+    cpl_tht = a.cpl_include_tht if a.cpl_include_tht is not None else bool(cfg.get("cpl_include_tht", False))
+    boards = a.boards or int(cfg.get("order_boards") or 10)
+    bom = a.bom or cfg.get("order_bom")
+    if bom and not os.path.isabs(bom):
+        bom = os.path.join(src, bom)
+    if bom and not os.path.isfile(bom):
+        print("order BOM not found: %s" % bom, file=sys.stderr)
+        return 2
+
+    tmp = tempfile.mkdtemp(prefix="vet-jlc-")
+    work = os.path.join(tmp, "board")
+    shutil.copytree(src, work, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+    proj = os.path.normpath(os.path.join(work, project_rel))
+    common = (["--bom", bom] if bom else []) + (["--cpl-include-tht"] if cpl_tht else [])
+    steps = [
+        ("placement", "Placement at CPL origin (JLC footprint on our pads)",
+         ["placement", "--project-dir", proj, "--report", os.path.join(out, "placement.json")] + common),
+        ("stock", "JLC stock (exact LCSC number, %d boards)" % boards,
+         ["stock", "--project-dir", proj, "--report", os.path.join(out, "stock.json"), "--boards", str(boards)] + common),
+    ]
+    rows, bad = [], False
+    started = datetime.datetime.now().astimezone()
+    for key, name, args in steps:
+        rc, o, _ = vp.sh([vp.TOOLS["fabgate"]] + args, cwd=work)
+        st = vp.PASS if rc == 0 else (vp.ERROR if rc in (124, 127) else vp.FAIL)
+        bad |= st != vp.PASS
+        log = vp.save_log(out, "jlc-" + key, o)
+        rows.append((name, st, o))
+        print("[vet-jlc-order] %s: %s" % (name, st))
+    verdict = "BLOCKED" if bad else "READY TO ORDER"
+    md = ["# JLC order check: %s\n" % os.path.basename(proj),
+          "- Verdict: **%s**" % verdict,
+          "- Run: %s" % started.strftime("%Y-%m-%d %H:%M %Z"),
+          "- BOM checked: `%s`" % (os.path.relpath(bom, src) if bom and bom.startswith(src) else (bom or "board LCSC fields")),
+          "- Boards: %d; cpl_include_tht=%s" % (boards, cpl_tht),
+          "- Network: easyeda.com (footprints) and jlcpcb.com (stock), LCSC numbers only.\n"]
+    for name, st, o in rows:
+        md += ["## %s: %s\n" % (name, st), "```", o.strip()[-6000:], "```\n"]
+    md += ["## Still a human step\n",
+           "- Before paying, compare JLC's placement preview against the polarity sheet, and record the order number "
+           "in the board repo.",
+           "- Never change a part at JLC's order screen: change it in the board repo, let CI pass, then order."]
+    open(os.path.join(out, "jlc-order-report.md"), "w", encoding="utf-8").write("\n".join(md))
+    json.dump({"verdict": verdict, "boards": boards, "bom": bom,
+               "steps": [{"name": n, "status": s} for n, s, _ in rows]},
+              open(os.path.join(out, "jlc-order-report.json"), "w"), indent=1)
+    print("[vet-jlc-order] verdict: %s" % verdict)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

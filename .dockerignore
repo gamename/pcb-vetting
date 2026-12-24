@@ -1,0 +1,10 @@
+# Never send board designs into the build context.
+**/*.kicad_pcb
+**/*.kicad_sch
+**/*.kicad_pro
+**/*.kicad_prl
+**/*.pretty
+**/*.kicad_sym
+.git
+out/
+vetting-out/

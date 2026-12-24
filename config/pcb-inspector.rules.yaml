@@ -1,0 +1,8 @@
+# pcb-inspector configuration used by vet-pcb.
+# Layer 3 (multimodal vision AI) is OFF. vet-pcb also passes --no-vision and
+# never calls the `vision` or `mcp` commands.
+kicad_cli_path: null
+enable_drc: true
+enable_erc: true
+enable_heuristics: true
+enable_vision: false

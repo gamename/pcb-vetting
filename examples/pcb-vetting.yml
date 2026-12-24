@@ -1,0 +1,26 @@
+# Optional per-board settings for vet-pcb. Put this file in the board repo
+# root (the directory mounted at /work) or in the project directory.
+# Command-line options override these values.
+#
+# project_dir: directory that holds the single .kicad_pro (relative to the
+# mounted board repo). Default: auto-detected when there is exactly one.
+project_dir: rev1
+
+# pcb-fab-gate inputs, same meaning as in the board repo's fab-gate workflow.
+rf_board: true
+keepout_zone_name: ANT_KEEPOUT
+cpl_include_tht: false
+
+# Optional hardware version file (repo-relative). If omitted and
+# <project_dir>/VERSION exists, that file is used.
+version_file: rev1/VERSION
+
+# vet-jlc-order (order-day checks). The BOM being ordered,
+# if it differs from the board's LCSC fields, and how many boards.
+# order_bom: rev1/jlcpcb/order-bom.csv
+# order_boards: 10
+
+# No-consignment exceptions approved for this board (comma-separated refs),
+# with who approved them and when. Every other DNP / hand-fit part still FLAGs.
+# approved_exceptions: J5,J6
+# approved_exceptions_reason: who approved it, when and why

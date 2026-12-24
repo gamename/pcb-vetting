@@ -1,0 +1,8 @@
+# Template for a board repo's verification/pcb/params.yaml (optional).
+# kicad-verify reads <project>/verification/pcb/ from the board repo when it
+# exists. Without it, kicad-verify uses its built-in defaults and reports the
+# requirements that need project inputs as NOT_VERIFIABLE.
+# See kicad-verify's own templates (`kicadverify init`) for every key.
+#
+# kicad_happy:
+#   enabled: true      # default; the engine is vendored in the image

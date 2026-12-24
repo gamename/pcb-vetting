@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""vet-pcb: run every PCB vetting check on one board and write one report.
+
+The board repository is mounted read-only at /work (or given as BOARD_DIR).
+All tools run on a temporary copy, so nothing in the board repo is modified.
+Reports go to /out (or --out). No network is used: run the container with
+--network none. No outside review service is called.
+
+Exit codes: 0 = no blocking result; 1 = at least one blocking result;
+2 = usage or setup error.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+OPT = "/opt/vetting"
+TOOLS = {
+    "fabgate": OPT + "/fabgate/bin/pcb-gate",
+    "kverify": OPT + "/kverify/bin/kicadverify",
+    "kibot": OPT + "/kibot/bin/kibot",
+    "akcli": OPT + "/akcli/bin/akcli",
+    "inspector": OPT + "/inspector/bin/pcb-inspector",
+}
+SYS_PY = "/usr/bin/python3"
+
+# status values
+PASS, FAIL, REVIEW, ERROR, SKIPPED, INFO = "PASS", "FAIL", "REVIEW", "ERROR", "SKIPPED", "INFO"
+
+
+def sh(cmd, cwd=None, timeout=1800, env=None):
+    e = dict(os.environ)
+    e.update({"NO_COLOR": "1", "TERM": "dumb"})
+    # kicad-verify's engine is vendored in the image; never let it be downloaded.
+    e.setdefault("KICAD_HAPPY_DIR", OPT + "/kicad-happy-v2.3.1")
+    e.setdefault("KICAD_VERIFY_CACHE", "/tmp/kicad-verify-cache")
+    if env:
+        e.update(env)
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=timeout, errors="replace")
+        return p.returncode, p.stdout, time.time() - t0
+    except subprocess.TimeoutExpired as ex:
+        return 124, (ex.stdout or "") + "\n[vet-pcb] timed out after %ss" % timeout, time.time() - t0
+    except FileNotFoundError as ex:
+        return 127, "[vet-pcb] command not found: %s" % ex, time.time() - t0
+
+
+def read_simple_yaml(path):
+    """Read the flat key: value subset used by pcb-vetting.yml."""
+    out = {}
+    if not path or not os.path.isfile(path):
+        return out
+    for line in open(path, encoding="utf-8"):
+        line = line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        v = v.strip().strip('"').strip("'")
+        if v.lower() in ("true", "yes"):
+            v = True
+        elif v.lower() in ("false", "no"):
+            v = False
+        out[k.strip()] = v
+    return out
+
+
+def find_projects(root):
+    hits = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in (".git", ".history", "node_modules")]
+        for f in files:
+            if f.endswith(".kicad_pro"):
+                hits.append(os.path.relpath(d, root))
+    return sorted(hits)
+
+
+def seed_lib_tables(home):
+    """Same as the fab gate workflow: make the stock global library tables visible."""
+    src = "/home/kicad/.config/kicad/10.0"
+    dst = os.path.join(home, ".config", "kicad", "10.0")
+    os.makedirs(dst, exist_ok=True)
+    for t in ("fp-lib-table", "sym-lib-table"):
+        if os.path.isfile(os.path.join(src, t)) and not os.path.isfile(os.path.join(dst, t)):
+            shutil.copy(os.path.join(src, t), os.path.join(dst, t))
+
+
+class Report:
+    def __init__(self, out):
+        self.out = out
+        self.steps = []
+
+    def add(self, name, status, summary, log=None, blocking=False, detail_md=None):
+        self.steps.append({"name": name, "status": status, "summary": summary, "log": log,
+                           "blocking": blocking and status in (FAIL, ERROR), "detail_md": detail_md})
+        print("[vet-pcb] %-44s %-8s %s" % (name, status, summary), flush=True)
+
+
+def save_log(out, name, text):
+    fn = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") + ".log"
+    with open(os.path.join(out, "logs", fn), "w", encoding="utf-8") as f:
+        f.write(text)
+    return "logs/" + fn
+
+
+def adjudicate(js, sections):
+    d = json.load(open(js))
+    live, excluded = [], []
+    if "sheets" in d:
+        for sheet in d.get("sheets", []):
+            for v in sheet.get("violations", []):
+                (excluded if v.get("excluded") else live).append(("erc", v))
+    else:
+        for s in sections:
+            for v in d.get(s, []):
+                (excluded if v.get("excluded") else live).append((s, v))
+    return live, excluded
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="vet-pcb",
+                                 description="Vet a KiCad board before fabrication; writes one combined report.")
+    ap.add_argument("board_dir", nargs="?", default="/work", help="board repository (default /work)")
+    ap.add_argument("--out", default="/out", help="output directory (default /out)")
+    ap.add_argument("--project-dir", help="directory holding the .kicad_pro, relative to board_dir")
+    ap.add_argument("--rf-board", action="store_true", default=None)
+    ap.add_argument("--keepout-zone-name")
+    ap.add_argument("--cpl-include-tht", action="store_true", default=None)
+    ap.add_argument("--version-file", help="hardware version file, relative to board_dir")
+    ap.add_argument("--skip", default="", help="comma-separated checks to skip: fabgate,kicad-verify,kibot,pcb-inspector,akcli,render")
+    ap.add_argument("--versions", action="store_true", help="print tool versions and exit")
+    a = ap.parse_args()
+
+    if a.versions:
+        print(open(OPT + "/VERSIONS").read() if os.path.exists(OPT + "/VERSIONS") else "VERSIONS file missing")
+        rc, o, _ = sh(["kicad-cli", "version"])
+        print("kicad-cli", o.strip())
+        for k, p in TOOLS.items():
+            print(k, "present" if os.path.exists(p) else "MISSING", p)
+        return 0
+
+    src = os.path.abspath(a.board_dir)
+    out = os.path.abspath(a.out)
+    if not os.path.isdir(src):
+        print("board directory not found: %s (mount the board repo at /work)" % src, file=sys.stderr)
+        return 2
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+
+    cfg = {}
+    for c in (os.path.join(src, "pcb-vetting.yml"),):
+        cfg.update(read_simple_yaml(c))
+    project_rel = a.project_dir or cfg.get("project_dir")
+    if not project_rel:
+        hits = find_projects(src)
+        if len(hits) != 1:
+            print("found %d KiCad projects under %s: %s. Set project_dir in pcb-vetting.yml or pass --project-dir."
+                  % (len(hits), src, ", ".join(hits) or "none"), file=sys.stderr)
+            return 2
+        project_rel = hits[0]
+    if os.path.isdir(os.path.join(src, project_rel)):
+        cfg.update({k: v for k, v in read_simple_yaml(os.path.join(src, project_rel, "pcb-vetting.yml")).items()
+                    if k not in cfg})
+    rf_board = a.rf_board if a.rf_board is not None else bool(cfg.get("rf_board", False))
+    keepout = a.keepout_zone_name or cfg.get("keepout_zone_name") or "ANT_KEEPOUT"
+    cpl_tht = a.cpl_include_tht if a.cpl_include_tht is not None else bool(cfg.get("cpl_include_tht", False))
+    version_file = a.version_file or cfg.get("version_file")
+    if not version_file and os.path.isfile(os.path.join(src, project_rel, "VERSION")):
+        version_file = os.path.join(project_rel, "VERSION")
+    skip = set(x.strip() for x in a.skip.split(",") if x.strip())
+
+    # Work on a copy so tools that write into the project cannot touch the board repo.
+    tmp = tempfile.mkdtemp(prefix="vet-pcb-")
+    work = os.path.join(tmp, "board")
+    shutil.copytree(src, work, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+    home = os.path.join(tmp, "home")
+    os.makedirs(home, exist_ok=True)
+    os.environ["HOME"] = home
+    seed_lib_tables(home)
+    proj = os.path.normpath(os.path.join(work, project_rel))
+    pros = [f for f in os.listdir(proj) if f.endswith(".kicad_pro")] if os.path.isdir(proj) else []
+    if len(pros) != 1:
+        print("expected exactly one .kicad_pro in %s, found %d" % (project_rel, len(pros)), file=sys.stderr)
+        return 2
+    base = pros[0][:-len(".kicad_pro")]
+    sch = os.path.join(proj, base + ".kicad_sch")
+    pcb = os.path.join(proj, base + ".kicad_pcb")
+
+    rep = Report(out)
+    started = datetime.datetime.now().astimezone()
+
+    # ---- kicad-cli ERC / DRC (fab-gate flags, JSON adjudication) ----
+    erc_json = os.path.join(out, "erc.json")
+    rc, o, dt = sh(["kicad-cli", "sch", "erc", "--severity-all", "--format", "json", "-o", erc_json, sch], cwd=proj)
+    try:
+        live, excl = adjudicate(erc_json, [])
+        rep.add("kicad-cli ERC (--severity-all)", PASS if not live else FAIL,
+                "%d violation(s), %d excluded" % (len(live), len(excl)), save_log(out, "kicad-cli-erc", o + "\n" + "\n".join(
+                    "%s (%s): %s" % (v.get("type"), v.get("severity"), v.get("description")) for _, v in live)), blocking=True)
+    except Exception as e:
+        rep.add("kicad-cli ERC (--severity-all)", ERROR, "could not read ERC report: %s" % e, save_log(out, "kicad-cli-erc", o), blocking=True)
+    drc_json = os.path.join(out, "drc.json")
+    rc, o, dt = sh(["kicad-cli", "pcb", "drc", "--all-track-errors", "--schematic-parity", "--refill-zones",
+                    "--severity-all", "--format", "json", "-o", drc_json, pcb], cwd=proj)
+    try:
+        live, excl = adjudicate(drc_json, ["violations", "unconnected_items", "schematic_parity"])
+        by = {}
+        for s, _ in live:
+            by[s] = by.get(s, 0) + 1
+        rep.add("kicad-cli DRC (parity, refill, all track errors)", PASS if not live else FAIL,
+                "%d violation(s) %s, %d excluded" % (len(live), by or "", len(excl)), save_log(out, "kicad-cli-drc", o + "\n" + "\n".join(
+                    "[%s] %s (%s): %s" % (s, v.get("type"), v.get("severity"), v.get("description")) for s, v in live)), blocking=True)
+    except Exception as e:
+        rep.add("kicad-cli DRC", ERROR, "could not read DRC report: %s" % e, save_log(out, "kicad-cli-drc", o), blocking=True)
+
+    # ---- pcb-fab-gate v1.16.0 checks (same commands as gate.yml) ----
+    if "fabgate" in skip:
+        rep.add("pcb-fab-gate v1.16.0", SKIPPED, "skipped by --skip")
+    else:
+        fg = os.path.join(out, "fabgate")
+        os.makedirs(fg, exist_ok=True)
+        steps = [
+            ("arm", ["arm", "--project-dir", proj, "--report", os.path.join(fg, "arm.json")]),
+            ("canary", ["canary", "--project-dir", proj, "--keepout-zone-name", keepout, "--report", os.path.join(fg, "canary.json")]),
+            ("netlist", ["netlist", "--project-dir", proj, "--report", os.path.join(fg, "netlist.json")]),
+            ("keepout", ["keepout", "--project-dir", proj, "--keepout-zone-name", keepout, "--report", os.path.join(fg, "keepout.json")]
+             + (["--rf-board"] if rf_board else [])),
+            ("overlap", ["overlap", "--project-dir", proj, "--report", os.path.join(fg, "overlap.json")]),
+            ("via-in-pad", ["via-in-pad", "--project-dir", proj, "--report", os.path.join(fg, "viainpad.json")]),
+        ]
+        if version_file:
+            steps.append(("version", ["version", "--project-dir", proj, "--version-file",
+                                      os.path.join(work, version_file), "--report", os.path.join(fg, "version.json")]))
+        jlc = os.path.join(fg, "jlc")
+        os.makedirs(jlc, exist_ok=True)
+        steps.append(("cpl", ["cpl", "--project-dir", proj, "--out-dir", jlc, "--report", os.path.join(jlc, "cpl.json")]
+                      + (["--cpl-include-tht"] if cpl_tht else [])))
+        for name, args in steps:
+            rc, o, dt = sh([TOOLS["fabgate"]] + args, cwd=work)
+            st = PASS if rc == 0 else (ERROR if rc in (124, 127) else FAIL)
+            last = [l for l in o.strip().splitlines() if l.strip()]
+            rep.add("pcb-fab-gate: %s" % name, st, (last[-1][:200] if last else "exit %d" % rc),
+                    save_log(out, "fabgate-" + name, o), blocking=True)
+
+    # ---- kicad-verify 0.6.0, fab gate ----
+    if "kicad-verify" in skip:
+        rep.add("kicad-verify 0.6.0", SKIPPED, "skipped by --skip")
+    else:
+        kv = os.path.join(out, "kicad-verify")
+        os.makedirs(kv, exist_ok=True)
+        rc, o, dt = sh([TOOLS["kverify"], "verify", proj, "--gate", "fab", "--markdown", os.path.join(kv, "verify-fab.md")], cwd=work)
+        rc2, oj, _ = sh([TOOLS["kverify"], "verify", proj, "--gate", "fab", "--json"], cwd=work)
+        open(os.path.join(kv, "verify-fab.json"), "w").write(oj)
+        first = next((l for l in o.splitlines() if l.startswith("Requirements:")), "")
+        gate = next((l for l in o.splitlines() if l.startswith("Gate fab:")), "")
+        st = PASS if rc == 0 else (ERROR if rc in (124, 127) else FAIL)
+        rep.add("kicad-verify 0.6.0 (gate fab)", st, (first + "; " + gate).strip("; ") or "exit %d" % rc,
+                save_log(out, "kicad-verify", o), blocking=False)
+
+    # ---- KiBot 1.9.1 preflights ----
+    if "kibot" in skip:
+        rep.add("KiBot 1.9.1", SKIPPED, "skipped by --skip")
+    else:
+        kb = os.path.join(out, "kibot")
+        os.makedirs(kb, exist_ok=True)
+        rc, o, dt = sh([TOOLS["kibot"], "-b", pcb, "-e", sch, "-c", OPT + "/config/kibot.kibot.yaml", "-d", kb, "-A"], cwd=proj)
+        warn = len(re.findall(r"^WARNING", o, re.M))
+        err = len(re.findall(r"^ERROR", o, re.M))
+        st = ERROR if rc in (124, 127) else (FAIL if rc != 0 or err else (REVIEW if warn else PASS))
+        rep.add("KiBot 1.9.1 (ERC, DRC, zone fills, LCSC field)", st,
+                "exit %d, %d warning line(s), %d error line(s)" % (rc, warn, err), save_log(out, "kibot", o))
+
+    # ---- pcb-inspector 0.2.1, vision off ----
+    if "pcb-inspector" in skip:
+        rep.add("pcb-inspector 0.2.1", SKIPPED, "skipped by --skip")
+    else:
+        pi = os.path.join(out, "pcb-inspector")
+        os.makedirs(pi, exist_ok=True)
+        cfgp = OPT + "/config/pcb-inspector.rules.yaml"
+        rc1, o1, _ = sh([TOOLS["inspector"], "drc", proj, "--config", cfgp, "--require-kicad-cli",
+                         "--format", "json", "--output", os.path.join(pi, "drc")], cwd=work)
+        rc2, o2, _ = sh([TOOLS["inspector"], "analyze", proj, "--config", cfgp,
+                         "--format", "json", "--output", os.path.join(pi, "analyze")], cwd=work)
+        st1 = PASS if rc1 == 0 else (ERROR if rc1 in (124, 127) else FAIL)
+        rep.add("pcb-inspector 0.2.1: drc", st1, "exit %d" % rc1, save_log(out, "pcb-inspector-drc", o1))
+        st2 = PASS if rc2 == 0 else (ERROR if rc2 in (124, 127) else REVIEW)
+        rep.add("pcb-inspector 0.2.1: analyze (heuristics, vision off)", st2,
+                "exit %d%s" % (rc2, " (heuristic findings, advisory)" if rc2 == 1 else ""),
+                save_log(out, "pcb-inspector-analyze", o2))
+
+    # ---- akcli 0.24.0 ----
+    if "akcli" in skip:
+        rep.add("akcli 0.24.0", SKIPPED, "skipped by --skip")
+    else:
+        ak = os.path.join(out, "akcli")
+        os.makedirs(ak, exist_ok=True)
+        for name, args in (("check", ["check", sch]),
+                           ("review analyze", ["review", "analyze", sch]),
+                           ("verify (schematic vs board)", ["verify", sch, pcb])):
+            rc, o, dt = sh([TOOLS["akcli"]] + args, cwd=proj)
+            open(os.path.join(ak, re.sub(r"\W+", "-", name) + ".txt"), "w").write(o)
+            if name.startswith("verify"):
+                st = PASS if rc == 0 else (ERROR if rc in (124, 127) else FAIL)
+            else:
+                st = ERROR if rc in (124, 127) else (PASS if rc == 0 and not re.search(r"\b(WARNING|ERROR)\b", o) else REVIEW)
+                if rc != 0 and rc not in (124, 127):
+                    st = REVIEW
+            summ = next((l.strip() for l in o.splitlines() if "EQUIVALENCE" in l), None) or \
+                "%d finding line(s), exit %d" % (len(re.findall(r"^\s*(WARNING|ERROR|INFO|NOTE)\b", o, re.M)), rc)
+            rep.add("akcli 0.24.0: %s" % name, st, summ, save_log(out, "akcli-" + name, o))
+
+    # ---- SVW standing check: no consignment ----
+    nc = os.path.join(out, "no-consignment")
+    approved = str(cfg.get("approved_exceptions") or "")
+    rc, o, dt = sh([SYS_PY, OPT + "/checks/no_consignment.py", proj, "--out-dir", nc]
+                   + (["--cpl-include-tht"] if cpl_tht else [])
+                   + (["--approved", approved, "--approved-reason", str(cfg.get("approved_exceptions_reason") or "")]
+                      if approved else []))
+    st = PASS if rc == 0 else (FAIL if rc == 1 else ERROR)
+    rep.add("SVW no-consignment check", st, o.strip().splitlines()[-1] if o.strip() else "exit %d" % rc,
+            save_log(out, "no-consignment", o), blocking=True,
+            detail_md=open(os.path.join(nc, "no-consignment.md")).read() if os.path.exists(os.path.join(nc, "no-consignment.md")) else None)
+
+    # ---- SVW standing check: footprint provenance (automated part) ----
+    fp = os.path.join(out, "footprint-provenance")
+    rc, o, dt = sh([SYS_PY, OPT + "/checks/footprint_provenance.py", pcb, "--out-dir", fp])
+    unv = None
+    try:
+        unv = json.load(open(os.path.join(fp, "footprint-provenance.json")))["unverified"]
+    except Exception:
+        pass
+    if rc != 0:
+        st = ERROR
+    else:
+        st = REVIEW if unv else PASS
+    rep.add("SVW footprint provenance (automated part)", st,
+            (o.strip().splitlines()[-1] if o.strip() else "exit %d" % rc)
+            + ("; each UNVERIFIED footprint needs the human drawing comparison" if unv else ""),
+            save_log(out, "footprint-provenance", o),
+            detail_md=open(os.path.join(fp, "footprint-provenance.md")).read() if os.path.exists(os.path.join(fp, "footprint-provenance.md")) else None)
+
+    # ---- board render (pictures of the assembled board, advisory) ----
+    if "render" in skip:
+        rep.add("Board render (3D, parts mounted)", SKIPPED, "skipped by --skip")
+    else:
+        br = os.path.join(out, "board-render")
+        rc, o, dt = sh([SYS_PY, OPT + "/checks/board_render.py", pcb, "--out-dir", br], cwd=proj)
+        no_model = None
+        try:
+            no_model = json.load(open(os.path.join(br, "board-render.json")))["without_model"]
+        except Exception:
+            pass
+        if rc != 0:
+            st = ERROR
+        else:
+            st = REVIEW if no_model else PASS
+        rep.add("Board render (3D, parts mounted)", st,
+                (o.strip().splitlines()[-1] if o.strip() else "exit %d" % rc)
+                + ("; PNGs in board-render/" if rc == 0 else ""),
+                save_log(out, "board-render", o),
+                detail_md=open(os.path.join(br, "board-render.md")).read() if os.path.exists(os.path.join(br, "board-render.md")) else None)
+
+    # ---- combined report ----
+    blocking = [s for s in rep.steps if s["blocking"]]
+    review = [s for s in rep.steps if s["status"] in (REVIEW, FAIL, ERROR) and not s["blocking"]]
+    verdict = "BLOCKED" if blocking else ("REVIEW NEEDED" if review else "NO BLOCKING RESULT")
+    rc_cli, kv_, _ = sh(["kicad-cli", "version"])
+    md = []
+    md.append("# PCB vetting report: %s\n" % base)
+    md.append("- Verdict: **%s**" % verdict)
+    md.append("- Run: %s" % started.strftime("%Y-%m-%d %H:%M %Z (America/Chicago)"))
+    md.append("- Project directory: `%s`" % project_rel)
+    md.append("- Settings: rf_board=%s, keepout_zone_name=%s, cpl_include_tht=%s, version_file=%s" %
+              (rf_board, keepout, cpl_tht, version_file or "none"))
+    md.append("- KiCad: %s" % kv_.strip())
+    if os.path.exists(OPT + "/VERSIONS"):
+        md.append("- Image: " + "; ".join(open(OPT + "/VERSIONS").read().replace("Name: ", "").replace(chr(10) + "Version: ", " ").split(chr(10))).strip("; "))
+    md.append("- Network: not used by vet-pcb. Run the container with `--network none`.\n")
+    md.append("| Check | Result | Blocking | Summary | Log |")
+    md.append("|---|---|---|---|---|")
+    for s in rep.steps:
+        md.append("| %s | %s | %s | %s | %s |" % (s["name"], s["status"], "yes" if s["blocking"] else "",
+                                               s["summary"].replace("|", "/"), ("[%s](%s)" % (s["log"], s["log"])) if s["log"] else ""))
+    md.append("")
+    md.append("Result meanings: PASS = the check reported no problem. FAIL = the check reported a problem. "
+              "REVIEW = findings to look at that are advisory or need a human decision. ERROR = the check "
+              "could not run. Blocking checks are kicad-cli ERC/DRC, every pcb-fab-gate step and the "
+              "no-consignment check; a FAIL or ERROR there makes the verdict BLOCKED. kicad-verify's fab gate "
+              "is reported but not blocking, because its JLC profile is marked unconfirmed by the tool itself.\n")
+    for s in rep.steps:
+        if s["detail_md"]:
+            md.append("## %s\n" % s["name"])
+            md.append(s["detail_md"])
+    md.append("## Human steps this report cannot do\n")
+    md.append("- Footprint provenance: compare every UNVERIFIED footprint with the maker's land-pattern drawing "
+              "(pin 1, every pad including thermal pads, and for connectors pitch, row spacing and position against "
+              "the mating part). MISMATCH or NO DRAWING FOUND is a fab blocker.")
+    md.append("- Bottom-side placement rotation: check in JLCPCB's placement preview; top and bottom need separate "
+              "rotation corrections.")
+    md.append("- Where the board silkscreen, the part's pin-1/+ mark and JLC's preview marker disagree on orientation, "
+              "escalate to JLCPCB support before ordering.\n")
+    open(os.path.join(out, "vetting-report.md"), "w", encoding="utf-8").write("\n".join(md))
+    json.dump({"verdict": verdict, "project": base, "steps": [{k: v for k, v in s.items() if k != "detail_md"}
+                                                             for s in rep.steps]},
+              open(os.path.join(out, "vetting-report.json"), "w"), indent=1)
+    print("[vet-pcb] verdict: %s; report: %s" % (verdict, os.path.join(out, "vetting-report.md")))
+    shutil.rmtree(tmp, ignore_errors=True)
+    return 1 if blocking else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
