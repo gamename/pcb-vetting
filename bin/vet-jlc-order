@@ -8,8 +8,11 @@ vet-pcb cannot see, because vet-pcb runs with no network:
 2. a substitute whose JLC library footprint has its origin 0.8 mm away from ours,
    so JLC placed it off its pads.
 
-This entrypoint runs `pcb-gate placement` and `pcb-gate stock` from pcb-fab-gate
-against the BOM being ordered. Both need easyeda.com and jlcpcb.com, so run this
+This entrypoint runs the JLC placement check (checks/jlc_placement.py) on the
+CPL being uploaded, and `pcb-gate stock` from pcb-fab-gate on the BOM being
+ordered. vet-pcb runs the same placement check offline from the footprints saved
+in <project>/easyeda-saved/; this command looks missing ones up and leaves a
+complete folder in <out>/jlc-placement/easyeda-saved/ to commit. Both need easyeda.com and jlcpcb.com, so run this
 container WITHOUT `--network none`. It reads the board repo only (a copy) and
 sends nothing but LCSC part numbers to JLC/EasyEDA.
 
@@ -18,7 +21,7 @@ sends nothing but LCSC part numbers to JLC/EasyEDA.
       /work --bom /work/rev1/jlcpcb/order-bom.csv --boards 10
 
 Settings come from pcb-vetting.yml like vet-pcb (project_dir, cpl_include_tht),
-plus optional `order_bom` (repo-relative) and `order_boards`.
+plus optional `order_bom` and `order_cpl` (repo-relative) and `order_boards`.
 Exit 0 = both PASS, 1 = a check failed or could not run, 2 = usage error.
 """
 import argparse
@@ -44,6 +47,7 @@ def main():
     ap.add_argument("--project-dir")
     ap.add_argument("--bom", help="the BOM being ordered (path; repo-relative paths are taken from board_dir). "
                                   "Default: order_bom in pcb-vetting.yml, else the board's own LCSC fields")
+    ap.add_argument("--cpl", help="the CPL being uploaded. Default: order_cpl in pcb-vetting.yml, else the gate's generated CPL")
     ap.add_argument("--boards", type=int, help="boards ordered (default order_boards in pcb-vetting.yml, else 10)")
     ap.add_argument("--cpl-include-tht", action="store_true", default=None)
     a = ap.parse_args()
@@ -73,6 +77,7 @@ def main():
     if bom and not os.path.isfile(bom):
         print("order BOM not found: %s" % bom, file=sys.stderr)
         return 2
+    cpl = vp.order_file(src, a.cpl or cfg.get("order_cpl"))
 
     tmp = tempfile.mkdtemp(prefix="vet-jlc-")
     work = os.path.join(tmp, "board")
@@ -80,13 +85,27 @@ def main():
     proj = os.path.normpath(os.path.join(work, project_rel))
     common = (["--bom", bom] if bom else []) + (["--cpl-include-tht"] if cpl_tht else [])
     steps = [
-        ("placement", "Placement at CPL origin (JLC footprint on our pads)",
-         ["placement", "--project-dir", proj, "--report", os.path.join(out, "placement.json")] + common),
         ("stock", "JLC stock (exact LCSC number, %d boards)" % boards,
          ["stock", "--project-dir", proj, "--report", os.path.join(out, "stock.json"), "--boards", str(boards)] + common),
     ]
     rows, bad = [], False
     started = datetime.datetime.now().astimezone()
+    pcbs = [f for f in os.listdir(proj) if f.endswith(".kicad_pcb")]
+    if not cpl:
+        gen = os.path.join(out, "jlc")
+        vp.sh([vp.TOOLS["fabgate"], "cpl", "--project-dir", proj, "--out-dir", gen] + (["--cpl-include-tht"] if cpl_tht else []), cwd=work)
+        cpl = os.path.join(gen, "jlc_cpl.csv")
+    if len(pcbs) == 1:
+        st, _, o, _ = vp.jlc_placement(os.path.join(proj, pcbs[0]), cpl, os.path.join(out, "jlc-placement"),
+                                       bom=bom, tht=cpl_tht, fetch=True, cfg=cfg,
+                                       saved=vp.order_file(src, cfg.get("jlc_footprints")))
+    else:
+        st, o = vp.ERROR, "expected one .kicad_pcb in %s, found %d" % (project_rel, len(pcbs))
+    vp.save_log(out, "jlc-placement", o)
+    name = "JLC placement (JLC's footprints on the board, from %s)" % os.path.basename(cpl)
+    bad |= st in (vp.FAIL, vp.ERROR)
+    rows.append((name, st, o))
+    print("[vet-jlc-order] %s: %s" % (name, st))
     for key, name, args in steps:
         rc, o, _ = vp.sh([vp.TOOLS["fabgate"]] + args, cwd=work)
         st = vp.PASS if rc == 0 else (vp.ERROR if rc in (124, 127) else vp.FAIL)

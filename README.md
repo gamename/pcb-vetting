@@ -40,6 +40,7 @@ The `-full` variant is the same KiCad release plus the KiCad stock 3D model libr
 | akcli | 0.24.0 | PyPI `akcli-kicad==0.24.0` |
 | no-consignment check | new script, `checks/no_consignment.py` | this repo |
 | footprint provenance check (automated part) | new script, `checks/footprint_provenance.py` | this repo |
+| JLC placement check | new script, `checks/jlc_placement.py` | this repo |
 | `vet-pcb` entrypoint | `bin/vet-pcb` | this repo |
 
 The versions are the ones used in local review runs on Dec 16, 2026. Each Python tool is installed in its own virtual environment under `/opt/vetting/` so their dependencies cannot clash. The Python dependencies of those tools are **not** individually pinned, so a rebuild later can pick up newer dependency releases.
@@ -107,7 +108,7 @@ Every `vet-pcb` run writes pictures of the board with its components mounted int
 
 ## Standing checks
 
-None of the third-party tools above performs these two checks.
+None of the third-party tools above performs these checks.
 
 ### No consignment (`checks/no_consignment.py`)
 
@@ -150,11 +151,35 @@ A synthetic test with unmodified stock footprints, a silkscreen-only edit, a fli
 
 **Limits:** footprint zones defined on all copper layers are treated as equal to the same zone on the board's copper layers, because KiCad trims them when a footprint is placed. 3D model assignments are not compared. Invisible extra metadata fields (such as LCSC or MPN) are ignored.
 
+### JLC placement (`checks/jlc_placement.py`)
+
+**Rule:** the placement file (CPL) uploaded to JLC must put every part on its pads, the right way round. JLC places *its own* footprint at the position and angle in the CPL. KiCad's origin and zero angle often differ from JLC's, so a CPL that agrees with KiCad can still put a connector millimetres off its pads or a chip on backwards.
+
+The check reads the CPL itself, lays JLC's own footprint for each part on the board at that position and angle, and compares pad by pad. It is **blocking**, runs in every `vet-pcb`, and `--skip` cannot turn it off.
+
+| Result | When |
+|---|---|
+| **FAIL** (blocking) | a pad is less than 50% covered by JLC's pad of the same number, because the part is off its pads or turned |
+| **FAIL** (blocking) | a part is missing from the CPL, on the wrong side, or in the CPL but not assembled |
+| **FAIL** (blocking) | JLC's footprint is not saved, or JLC publishes none. "Not checked" never counts as fine |
+| **FAIL** (blocking) | a diode, LED, polarised capacitor or battery holder has + and - swapped. These are paired by name, not pad number: JLC numbers some LEDs and battery holders the other way round from KiCad |
+| **REVIEW** | the pads line up but JLC numbers them differently (some switches), or JLC does not name + and - on a polarised part, or JLC's footprint has a pad our board does not, or the part is on the bottom: look at it in JLC's preview |
+
+- **On FAIL** it writes `jlc-placement/corrected-cpl.csv`, which has itself passed the check. If JLC has no footprint for a part, that row is left as it was and the report names it. Commit it, set `order_cpl` in `pcb-vetting.yml`, and upload that file.
+- **No network needed:** JLC's footprints are read from `<project_dir>/easyeda-saved/C<n>.json`, or from the folder named by `jlc_footprints` in `pcb-vetting.yml`. Use that when a change inside the project directory would need a new hardware version. Run `vet-jlc-order` once to get the folder, then commit it.
+- **Self-test on every run:** a good part moved 0.85 mm, and one turned half way, must both fail. `tests/test_jlc_placement.py` runs during the image build, so an image whose check is broken cannot be published.
+- **Bottom side:** JLC turns a part counter-clockwise looking at the side it is on. JLC's own preview confirmed this for five bottom parts on one board.
+- **Which file is checked:** `order_cpl` if set, otherwise the fab gate's generated CPL. The report names the file.
+
+It was added after a board where 14 of 46 parts were wrong in a CPL that had passed every other check. `pcb-gate cpl` compares the CPL with KiCad only. `pcb-gate placement` checks the origin but not the angle, and does not read the CPL.
+
+**Limits:** for chips and connectors it trusts the pad numbers in JLC's footprint. JLC's own placement preview is still the last look before paying.
+
 ## Order-day checks: `vet-jlc-order`
 
-`vet-pcb` runs with no network, so it cannot ask JLC anything. On one reorder that let two problems reach the order screen: a part JLC could no longer supply, and a substitute whose JLC footprint origin was 0.8 mm off ours, so JLC placed it off its pads.
+`vet-pcb` runs with no network, so it cannot ask JLC about stock or look up a new part. On one reorder that let two problems reach the order screen: a part JLC could no longer supply, and a substitute whose JLC footprint origin was 0.8 mm off ours, so JLC placed it off its pads.
 
-`vet-jlc-order` runs pcb-fab-gate's `placement` and `stock` steps on the BOM being ordered. It needs easyeda.com and jlcpcb.com, so run it **without** `--network none`; it sends only LCSC part numbers.
+`vet-jlc-order` runs the JLC placement check and pcb-fab-gate's `stock` step on the files being ordered. It needs easyeda.com and jlcpcb.com, so run it **without** `--network none`; it sends only LCSC part numbers.
 
 ```
 docker run --rm -v "$PWD:/work:ro" -v "$PWD/jlc-order-out:/out" \
@@ -162,7 +187,7 @@ docker run --rm -v "$PWD:/work:ro" -v "$PWD/jlc-order-out:/out" \
   /work [--bom rev1/jlcpcb/order-bom.csv] [--boards 10]
 ```
 
-- **Placement:** JLC's footprint at our CPL origin, no shift, every shared pad ≥50% covered. A failure prints the corrected CPL Mid X / Mid Y.
+- **Placement:** the same JLC placement check as `vet-pcb`, on the CPL being uploaded (`--cpl` or `order_cpl`). It looks up any JLC footprint that is not saved and leaves the complete `easyeda-saved/` folder in the output to commit.
 - **Stock:** exact LCSC number in JLC's parts search, stock ≥ designators × boards. Not found fails.
 - Writes `jlc-order-report.md` / `.json`; exit 1 if either check fails or can't run. `examples/board-repo-vetting.yml` runs it on every PR and weekly (stock watch).
 
@@ -185,12 +210,15 @@ Dockerfile                          image build, FROM kicad/kicad:10.0.9-full pi
 bin/vet-pcb                         entrypoint: runs all checks, writes one report
 bin/vet-jlc-order                   order-day checks (placement + JLC stock), needs network
 checks/no_consignment.py            no-consignment check
+checks/jlc_placement.py             JLC placement check (the CPL against JLC's own footprints)
+tests/test_jlc_placement.py         its tests, run during the image build
 checks/footprint_provenance.py      footprint provenance check, automated part
+checks/board_render.py              3D board renders
 config/kibot.kibot.yaml             KiBot preflights and outputs
 config/pcb-inspector.rules.yaml     pcb-inspector settings, vision off
 config/kicad-verify-params.yaml     notes on kicad-verify project inputs
 examples/pcb-vetting.yml            optional per-board settings file
-examples/board-repo-vetting.yml     example workflow for a board repo (not added to any board repo)
+examples/board-repo-vetting.yml     example workflow for a board repo
 .github/workflows/publish-image.yml build and publish the image to GHCR
 vendor/kicad-happy/                 kicad-happy v2.3.1, kicad-verify's engine (MIT licence)
 ```
@@ -220,14 +248,14 @@ docker run --rm --network none \
   pcb-vetting:local /work
 ```
 
-After the image is published, replace `pcb-vetting:local` with `ghcr.io/gamename/pcb-vetting:<tag>`. The image is public, so no `docker login` is needed to pull it.
+To use the published image instead of a local build, replace `pcb-vetting:local` with `ghcr.io/gamename/pcb-vetting:main` or a digest-pinned reference. The image is public, so no `docker login` is needed to pull it.
 
 Options:
 
 ```
 vet-pcb [BOARD_DIR] [--out DIR] [--project-dir DIR] [--rf-board]
         [--keepout-zone-name NAME] [--cpl-include-tht] [--version-file FILE]
-        [--skip fabgate,kicad-verify,kibot,pcb-inspector,akcli] [--versions]
+        [--skip fabgate,kicad-verify,kibot,pcb-inspector,akcli,render] [--versions]
 ```
 
 If the board folder contains more than one `.kicad_pro`, set `project_dir` in `pcb-vetting.yml` or pass `--project-dir`.
@@ -238,8 +266,8 @@ Exit code: 0 when no blocking check failed, 1 when a blocking check failed or co
 
 `vetting-out/vetting-report.md` has one row per check with a result: PASS, FAIL, REVIEW, ERROR or SKIPPED. The verdict is:
 
-- **BLOCKED** if kicad-cli ERC or DRC, any pcb-fab-gate step, or the no-consignment check failed or could not run.
-- **REVIEW NEEDED** if only advisory checks (kicad-verify, KiBot, pcb-inspector, akcli, footprint provenance) reported findings.
+- **BLOCKED** if kicad-cli ERC or DRC, any pcb-fab-gate step, the JLC placement check, or the no-consignment check failed or could not run.
+- **REVIEW NEEDED** if only advisory checks (kicad-verify, KiBot, pcb-inspector, akcli, footprint provenance, board render) reported findings.
 - **NO BLOCKING RESULT** otherwise.
 
 A clean report is not fabrication approval. The human steps listed at the end of the report still apply: the footprint drawing comparison, bottom-side rotation in JLC's placement preview, and escalation to JLCPCB support if orientation indicators disagree.
@@ -248,12 +276,12 @@ A clean report is not fabrication approval. The human steps listed at the end of
 
 The workflow `.github/workflows/publish-image.yml` builds the image on every push and pull request. A push to `main`, or a `vX.Y.Z` tag, also publishes it. A manual run publishes only when `publish` is set to true. It logs in to GHCR with the workflow's own `GITHUB_TOKEN` (`packages: write`), pushes `ghcr.io/gamename/pcb-vetting`, and then reports the package visibility (public).
 
+Each published build is tagged `sha-<commit>`, and builds from `main` are also tagged `main`. The image version is set by `SVW_VETTING_VERSION` in the `Dockerfile` and shown by `vet-pcb --versions`. To keep CI on one exact build, pin it by digest: `ghcr.io/gamename/pcb-vetting@sha256:<digest>`.
 
 ## Run from a board repository's CI
 
-`examples/board-repo-vetting.yml` shows a workflow that runs the published image in a board repository with `--network none` and uploads the report as an artifact. The image is public, so a board repository needs no package access grant to pull it.
+`examples/board-repo-vetting.yml` shows a workflow that runs the published image in a board repository with `docker run --network none` and uploads the report as an artifact. Do not use a job-level `container:` with `options: --network none`: the runner also attaches its own network and the job fails. Before the first run, commit JLC's saved footprints (see [JLC placement](#jlc-placement-checksjlc_placementpy)), or the placement check fails. The image is public, so a board repository needs no package access grant to pull it.
 
-## Build history and status
+## Status
 
-- The first version was drafted before Docker was available: the `kicad/kicad:10.0.9` linux/amd64 layers were downloaded from Docker Hub, checked against their digests, and unpacked. The Dockerfile's install steps were replayed inside that unpacked filesystem with bubblewrap, and `vet-pcb` was run there as the image's `kicad` user, with networking disabled, on a copy of a test board. This checked the install steps and the scripts, but it was not a Docker build: Dockerfile metadata such as `ENTRYPOINT`, `USER` and `LABEL` was not exercised by Docker.
-- hadolint 2.16.1 reported one warning (apt packages not pinned to a version) and one info item. actionlint reported no problems in the workflows.
+The image is built and published by GitHub Actions on every push to `main`. Version 0.3.x adds the blocking JLC placement check and its build-time tests. The first version was drafted by replaying the install steps in an unpacked KiCad image before the workflow existed.

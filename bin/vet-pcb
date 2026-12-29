@@ -29,6 +29,7 @@ TOOLS = {
     "inspector": OPT + "/inspector/bin/pcb-inspector",
 }
 SYS_PY = "/usr/bin/python3"
+GATE_PY = OPT + "/fabgate/bin/python"     # has pcb_gate and shapely
 
 # status values
 PASS, FAIL, REVIEW, ERROR, SKIPPED, INFO = "PASS", "FAIL", "REVIEW", "ERROR", "SKIPPED", "INFO"
@@ -122,6 +123,36 @@ def adjudicate(js, sections):
             for v in d.get(s, []):
                 (excluded if v.get("excluded") else live).append((s, v))
     return live, excluded
+
+
+def jlc_placement(pcb, cpl, out_dir, bom=None, tht=False, fetch=False, cfg=None, saved=None):
+    """Lay JLC's own footprints on the board from the CPL that will be uploaded. -> (status, summary, output, report)"""
+    cfg = cfg or {}
+    if not cpl or not os.path.isfile(cpl):
+        return ERROR, "no placement file to check: %s" % (cpl or "none generated"), "", None
+    args = [GATE_PY, OPT + "/checks/jlc_placement.py", pcb, "--cpl", cpl, "--out-dir", out_dir]
+    args += (["--bom", bom] if bom else []) + (["--cpl-include-tht"] if tht else []) + (["--fetch"] if fetch else [])
+    args += ["--saved", saved] if saved else []
+    if cfg.get("jlc_placement_exceptions"):
+        args += ["--approved", str(cfg["jlc_placement_exceptions"]),
+                 "--approved-reason", str(cfg.get("jlc_placement_exceptions_reason") or "")]
+    rc, o, _ = sh(args)
+    try:
+        counts = json.load(open(os.path.join(out_dir, "jlc-placement.json")))["counts"]
+    except Exception:
+        counts = None
+    if rc not in (0, 1) or counts is None:
+        st = ERROR
+    else:
+        st = FAIL if rc else (REVIEW if counts["REVIEW"] else PASS)
+    md = os.path.join(out_dir, "jlc-placement.md")
+    return st, (o.strip().splitlines()[-1][:200] if o.strip() else "exit %d" % rc), o, \
+        (open(md, encoding="utf-8").read() if counts is not None and os.path.exists(md) else None)
+
+
+def order_file(src, value):
+    """An order_bom / order_cpl path from pcb-vetting.yml, repo-relative."""
+    return None if not value else (str(value) if os.path.isabs(str(value)) else os.path.join(src, str(value)))
 
 
 def main():
@@ -247,6 +278,20 @@ def main():
             last = [l for l in o.strip().splitlines() if l.strip()]
             rep.add("pcb-fab-gate: %s" % name, st, (last[-1][:200] if last else "exit %d" % rc),
                     save_log(out, "fabgate-" + name, o), blocking=True)
+
+    # ---- SVW standing check: JLC placement (the CPL to be uploaded, against JLC's own footprints) ----
+    # Always runs, --skip included. No saved footprint = FAIL: "not checked" must not read as "fine".
+    jp = os.path.join(out, "jlc-placement")
+    cpl_file = order_file(work, cfg.get("order_cpl"))
+    if not cpl_file:
+        gen = os.path.join(out, "fabgate", "jlc")
+        if not os.path.isfile(os.path.join(gen, "jlc_cpl.csv")):
+            sh([TOOLS["fabgate"], "cpl", "--project-dir", proj, "--out-dir", gen] + (["--cpl-include-tht"] if cpl_tht else []), cwd=work)
+        cpl_file = os.path.join(gen, "jlc_cpl.csv")
+    st, summ, o, md_ = jlc_placement(pcb, cpl_file, jp, bom=order_file(work, cfg.get("order_bom")), tht=cpl_tht, cfg=cfg,
+                                  saved=order_file(work, cfg.get("jlc_footprints")))
+    rep.add("SVW JLC placement check", st, summ + (" [%s]" % (cfg.get("order_cpl") or "the gate's generated CPL")),
+            save_log(out, "jlc-placement", o), blocking=True, detail_md=md_)
 
     # ---- kicad-verify 0.6.0, fab gate ----
     if "kicad-verify" in skip:
@@ -390,8 +435,8 @@ def main():
     md.append("")
     md.append("Result meanings: PASS = the check reported no problem. FAIL = the check reported a problem. "
               "REVIEW = findings to look at that are advisory or need a human decision. ERROR = the check "
-              "could not run. Blocking checks are kicad-cli ERC/DRC, every pcb-fab-gate step and the "
-              "no-consignment check; a FAIL or ERROR there makes the verdict BLOCKED. kicad-verify's fab gate "
+              "could not run. Blocking checks are kicad-cli ERC/DRC, every pcb-fab-gate step, the JLC placement check and "
+              "the no-consignment check; a FAIL or ERROR there makes the verdict BLOCKED. kicad-verify's fab gate "
               "is reported but not blocking, because its JLC profile is marked unconfirmed by the tool itself.\n")
     for s in rep.steps:
         if s["detail_md"]:

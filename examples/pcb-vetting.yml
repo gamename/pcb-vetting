@@ -20,6 +20,17 @@ version_file: rev1/VERSION
 # order_bom: rev1/jlcpcb/order-bom.csv
 # order_boards: 10
 
+# The placement file (CPL) you will upload to JLC, repo-relative. vet-pcb and
+# vet-jlc-order both check this exact file against JLC's own footprints. Without
+# it they check the fab gate's generated CPL, which uses KiCad's origins and
+# angles and is often wrong for JLC: take corrected-cpl.csv from the report.
+# order_cpl: rev1/jlcpcb/order-cpl.csv
+# jlc_footprints: jlc/easyeda-saved
+# JLC's footprints must be saved in <project_dir>/easyeda-saved/, or in the folder jlc_footprints names (vet-pcb has no
+# network). vet-jlc-order writes that folder for you to commit.
+# jlc_placement_exceptions: J5
+# jlc_placement_exceptions_reason: who approved it, when and why
+
 # No-consignment exceptions approved for this board (comma-separated refs),
 # with who approved them and when. Every other DNP / hand-fit part still FLAGs.
 # approved_exceptions: J5,J6

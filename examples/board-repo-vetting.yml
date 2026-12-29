@@ -1,12 +1,13 @@
-# EXAMPLE ONLY. Not added to any board repo.
+# EXAMPLE. Copy to .github/workflows/pcb-vetting.yml in a board repo.
 # A board repo workflow that runs the published vetting image.
 #
 # The image ghcr.io/gamename/pcb-vetting is public, so any board repo can pull
-# it. The credentials below use the workflow's own token; they are harmless for
-# a public image and only matter if the package is ever made private.
+# it without credentials. To stay on one exact build, pin it by digest:
+#   ghcr.io/gamename/pcb-vetting@sha256:<digest>
 #
 # Put a pcb-vetting.yml in the board repo root (see examples/pcb-vetting.yml)
-# so the fab-gate settings match the board's own fab-gate workflow.
+# so the fab-gate settings match the board's own fab-gate workflow. Commit
+# JLC's saved footprints first, or the placement check fails.
 name: PCB vetting
 
 on:
@@ -17,23 +18,35 @@ on:
 
 permissions:
   contents: read
-  packages: read
+
+env:
+  IMAGE: ghcr.io/gamename/pcb-vetting:main   # or @sha256:<digest>
 
 jobs:
   vet:
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/gamename/pcb-vetting:main
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --network none
-      volumes:
-        - ${{ github.workspace }}/vetting-out:/out
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Run vet-pcb
-        run: vet-pcb "$GITHUB_WORKSPACE" --out /out
+      - name: Pull vetting image
+        run: docker pull "$IMAGE"
+      # Run the image with networking off. A job-level `container:` with
+      # `options: --network none` fails: the runner also attaches its own
+      # network ("conflicting options"). The board repo is mounted read-only.
+      - name: Run vet-pcb (network off)
+        run: |
+          mkdir -p vetting-out
+          chmod 777 vetting-out
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$GITHUB_WORKSPACE/vetting-out:/out" \
+            "$IMAGE" /work --out /out
+      - name: Show vetting report
+        if: always()
+        run: |
+          if [ -f vetting-out/vetting-report.md ]; then
+            cat vetting-out/vetting-report.md
+            cat vetting-out/vetting-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload vetting report
         if: always()
         uses: actions/upload-artifact@v4
@@ -41,23 +54,24 @@ jobs:
           name: vetting-report
           path: vetting-out/
 
-  # Order-day checks: JLC can supply
-  # every line, and JLC's own footprint lands on our pads at our CPL origin.
+  # Order-day checks: JLC can supply every line, and JLC's own footprint lands
+  # on our pads at the position and angle in the CPL.
   # Needs easyeda.com + jlcpcb.com, so this job has NO `--network none`.
-  # Required before every JLC order; also run weekly to catch parts going dead.
+  # Run before every JLC order; also run weekly to catch parts going dead.
   jlc-order:
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/gamename/pcb-vetting:main
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      volumes:
-        - ${{ github.workspace }}/jlc-order-out:/out
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Run vet-jlc-order
-        run: vet-jlc-order "$GITHUB_WORKSPACE" --out /out
+      - name: Pull vetting image
+        run: docker pull "$IMAGE"
+      - name: Run vet-jlc-order (network on)
+        run: |
+          mkdir -p jlc-order-out
+          chmod 777 jlc-order-out
+          docker run --rm --entrypoint vet-jlc-order \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$GITHUB_WORKSPACE/jlc-order-out:/out" \
+            "$IMAGE" /work --out /out
       - name: Upload JLC order report
         if: always()
         uses: actions/upload-artifact@v4

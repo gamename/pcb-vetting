@@ -16,12 +16,12 @@
 # kicad/kicad:10.0.9-full` on Dec 20, 2026:
 #   kicad/kicad:10.0.9-full    sha256:75ea7f8653b64b81df7c48a551b75fc5cc7bb5b477ebd3d7a5eff981763c9178
 #
-# No board files are copied into this image. Only tools, the two standing
-# checks and the entrypoint are added.
+# No board files are copied into this image. Only tools, the standing
+# checks and the entrypoints are added.
 
 FROM kicad/kicad:10.0.9-full@sha256:75ea7f8653b64b81df7c48a551b75fc5cc7bb5b477ebd3d7a5eff981763c9178
 
-ARG SVW_VETTING_VERSION=0.2.0
+ARG SVW_VETTING_VERSION=0.3.3
 LABEL org.opencontainers.image.title="pcb-vetting" \
       org.opencontainers.image.description="KiCad 10.0.9 plus PCB review tools and standing checks, for vetting boards before fabrication" \
       org.opencontainers.image.source="https://github.com/gamename/pcb-vetting" \
@@ -98,12 +98,16 @@ COPY checks/ /opt/vetting/checks/
 COPY config/ /opt/vetting/config/
 COPY bin/vet-pcb /usr/local/bin/vet-pcb
 COPY bin/vet-jlc-order /usr/local/bin/vet-jlc-order
+COPY tests/ /tmp/tests/
+# The build fails if the JLC placement check cannot tell a good placement file from a bad one.
+RUN /opt/vetting/fabgate/bin/python /tmp/tests/test_jlc_placement.py && rm -rf /tmp/tests
 RUN chmod 0755 /usr/local/bin/vet-pcb /usr/local/bin/vet-jlc-order /opt/vetting/checks/*.py \
  && mkdir -p /out && chown kicad:kicad /out
 
 # Record what was installed, for the report header.
 RUN { echo "pcb-vetting ${SVW_VETTING_VERSION}"; \
       echo "kicad-cli $(kicad-cli version)"; \
+      echo "jlc-placement check (blocking, build-tested)"; \
       echo "pcb-fab-gate v1.16.0 (a0e39b4e2d3e16d1ce74662668970c29387c761d)"; \
       /opt/vetting/kverify/bin/pip show kicad-verify | grep -E '^(Name|Version)'; \
       /opt/vetting/kibot/bin/pip show kibot | grep -E '^(Name|Version)'; \
